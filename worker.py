@@ -5,6 +5,7 @@ import os
 import random
 from collections import deque
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -314,16 +315,43 @@ class CampaignWorker:
 
         return self.status_dict()["folders_count"]
 
-    async def send_to_folder(self, folder_name: str, groups: list[tuple[object, str]], item: dict[str, Any]) -> None:
+    def _build_interleaved_queue(
+        self, folders: dict[str, list[tuple[object, str]]]
+    ) -> list[tuple[str, object, str]]:
+        ordered_lists: list[list[tuple[str, object, str]]] = []
+        used_keys: set[str] = set()
+
+        for target in self.target_folders:
+            matched_name = next((k for k in folders if k.lower() == target.strip().lower()), None)
+            if matched_name and matched_name not in used_keys and folders[matched_name]:
+                used_keys.add(matched_name)
+                ordered_lists.append([(matched_name, peer, gname) for peer, gname in folders[matched_name]])
+
+        for fname, grps in folders.items():
+            if fname not in used_keys and grps:
+                ordered_lists.append([(fname, peer, gname) for peer, gname in grps])
+
+        queue: list[tuple[str, object, str]] = []
+        for round_items in zip_longest(*ordered_lists, fillvalue=None):
+            for entry in round_items:
+                if entry is not None:
+                    queue.append(entry)
+        return queue
+
+    async def send_interleaved(self, folders: dict[str, list[tuple[object, str]]], item: dict[str, Any]) -> None:
         assert self.client is not None
         file_path = Path(item["file"])
-        if not groups or not file_path.exists():
+        if not folders or not file_path.exists():
+            return
+
+        queue = self._build_interleaved_queue(folders)
+        if not queue:
             return
 
         caption = item.get("text") or ""
         entities = self.build_entities(item.get("entities") or [], item.get("msg_id"))
 
-        for idx, (peer, gname) in enumerate(groups):
+        for idx, (folder_name, peer, gname) in enumerate(queue):
             await self.wait_if_paused()
             try:
                 await self.client.send_file(
@@ -341,7 +369,7 @@ class CampaignWorker:
             except Exception as exc:
                 log.error(f"Error inesperado en '{gname}' [{folder_name}]: {exc}")
 
-            if idx < len(groups) - 1:
+            if idx < len(queue) - 1:
                 await asyncio.sleep(random.randint(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS))
 
     async def loop(self) -> None:
@@ -371,10 +399,8 @@ class CampaignWorker:
                     idx = self.index % len(items)
                     current = items[idx]
                     self.last_run = datetime.now(timezone.utc).isoformat()
-                    log.info(f"Iniciando tanda #{idx + 1}/{len(items)} (msg_id={current['msg_id']})")
-                    for fname, grps in folders.items():
-                        await self.wait_if_paused()
-                        await self.send_to_folder(fname, grps, current)
+                    log.info(f"Iniciando tanda #{idx + 1}/{len(items)} (msg_id={current['msg_id']}) en modo intercalado")
+                    await self.send_interleaved(folders, current)
                     self.index = (idx + 1) % len(items)
             except Exception as exc:
                 self.last_error = str(exc)
