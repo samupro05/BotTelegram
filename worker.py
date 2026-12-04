@@ -59,13 +59,13 @@ DEFAULT_FOLDERS = [
     "musas",
     "traviesas",
     "mk",
-    "HARLEY",
-    "TAMMY",
-    "BABIES",
-    "PERIS",
-    "SUGAR",
-    "MAE",
-    "AMOR PROPIO",
+    "harley",
+    "tammy",
+    "babies",
+    "peris",
+    "sugar",
+    "mae",
+    "amorpropio",
 ]
 MEDIA_DIR = Path("/tmp/datos_envio/media")
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
