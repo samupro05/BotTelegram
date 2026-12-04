@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from worker import recent_logs, worker
+from worker import DEFAULT_FOLDERS, recent_logs, worker
 
 log = logging.getLogger("render_worker")
 
@@ -74,6 +74,10 @@ async def resume_worker():
 @app.post("/folders")
 async def set_folders(payload: FoldersPayload):
     cleaned = [f.strip() for f in payload.folders if f and f.strip()]
-    worker.target_folders = cleaned
+    worker.target_folders = cleaned if cleaned else list(DEFAULT_FOLDERS)
+    counts = await worker.refresh_folders_count()
     log.info(f"Carpetas objetivo actualizadas: {worker.target_folders}")
-    return {"target_folders": worker.target_folders}
+    return {
+        "target_folders": worker.target_folders,
+        "folders_count": counts,
+    }

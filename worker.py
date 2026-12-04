@@ -55,7 +55,18 @@ CYCLE_SECONDS = max(10, env_int("CYCLE_SECONDS", 2533))
 MIN_DELAY_SECONDS = max(1, env_int("MIN_DELAY_SECONDS", 47))
 MAX_DELAY_SECONDS = max(MIN_DELAY_SECONDS, env_int("MAX_DELAY_SECONDS", 96))
 
-DEFAULT_FOLDERS = ["musas", "traviesas", "mk", "HARLEY", "TAMMY", "BABIES", "PERIS", "SUGAR", "MAE", "AMOR PROPIO"]
+DEFAULT_FOLDERS = [
+    "musas",
+    "traviesas",
+    "mk",
+    "HARLEY",
+    "TAMMY",
+    "BABIES",
+    "PERIS",
+    "SUGAR",
+    "MAE",
+    "AMOR PROPIO",
+]
 MEDIA_DIR = Path("/tmp/datos_envio/media")
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -89,8 +100,8 @@ class CampaignWorker:
         self.paused: bool = False
         self.index: int = 0
         self.items: list[dict[str, Any]] = []
-        self.folders_count: dict[str, int] = {}
         self.target_folders: list[str] = list(DEFAULT_FOLDERS)
+        self.folders_count: dict[str, int] = {name: 0 for name in DEFAULT_FOLDERS}
         self.last_run: str | None = None
         self.last_error: str | None = None
 
@@ -98,6 +109,10 @@ class CampaignWorker:
         total_items = len(self.items)
         current_idx = (self.index % total_items) if total_items else 0
         current_item = self.items[current_idx] if total_items else None
+        ordered_counts = {
+            fname: int(self.folders_count.get(fname, 0))
+            for fname in self.target_folders
+        }
         return {
             "running": self.task is not None and not self.task.done(),
             "paused": self.paused,
@@ -105,7 +120,7 @@ class CampaignWorker:
             "total_items": total_items,
             "current_msg_id": current_item["msg_id"] if current_item else None,
             "target_folders": self.target_folders,
-            "folders_count": self.folders_count,
+            "folders_count": ordered_counts,
             "cycle_seconds": CYCLE_SECONDS,
             "min_delay_seconds": MIN_DELAY_SECONDS,
             "max_delay_seconds": MAX_DELAY_SECONDS,
@@ -238,7 +253,7 @@ class CampaignWorker:
 
         wanted = {f.strip().lower() for f in self.target_folders if f.strip()}
         result_map: dict[str, list[tuple[object, str]]] = {}
-        summary: dict[str, int] = {}
+        found_counts_by_lower: dict[str, int] = {}
 
         for flt in raw_filters:
             title_obj = getattr(flt, "title", None)
@@ -276,11 +291,29 @@ class CampaignWorker:
                     log.warning(f"No se pudo resolver chat en '{folder_name}': {exc}")
 
             result_map[folder_name] = group_list
-            summary[folder_name] = len(group_list)
+            found_counts_by_lower[folder_name.lower()] = len(group_list)
+
+        summary: dict[str, int] = {}
+        for fname in self.target_folders:
+            summary[fname] = found_counts_by_lower.get(fname.strip().lower(), 0)
 
         self.folders_count = summary
         return result_map
-    
+
+    async def refresh_folders_count(self) -> dict[str, int]:
+        for fname in self.target_folders:
+            self.folders_count.setdefault(fname, 0)
+
+        if not self.client or not self.client.is_connected():
+            return self.status_dict()["folders_count"]
+
+        try:
+            await self.get_folder_groups()
+        except Exception as exc:
+            log.warning(f"No se pudo refrescar conteo de carpetas: {exc}")
+
+        return self.status_dict()["folders_count"]
+
     async def send_to_folder(self, folder_name: str, groups: list[tuple[object, str]], item: dict[str, Any]) -> None:
         assert self.client is not None
         file_path = Path(item["file"])
@@ -326,6 +359,7 @@ class CampaignWorker:
 
         log.info("Worker conectado a Telegram con StringSession.")
         self.last_error = None
+        await self.refresh_folders_count()
 
         while True:
             try:
