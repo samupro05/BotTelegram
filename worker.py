@@ -51,11 +51,11 @@ SOURCE_GROUP = os.getenv("SOURCE_GROUP", "").strip()
 SOURCE_TOPIC_NAME = os.getenv("SOURCE_TOPIC_NAME", "spam").strip()
 SOURCE_TOPIC_ID = env_int("SOURCE_TOPIC_ID", 0)
 
-CYCLE_SECONDS = max(10, env_int("CYCLE_SECONDS", 3601))
-MIN_DELAY_SECONDS = max(1, env_int("MIN_DELAY_SECONDS", 60))
-MAX_DELAY_SECONDS = max(MIN_DELAY_SECONDS, env_int("MAX_DELAY_SECONDS", 115))
+CYCLE_SECONDS = max(10, env_int("CYCLE_SECONDS", 2533))
+MIN_DELAY_SECONDS = max(1, env_int("MIN_DELAY_SECONDS", 47))
+MAX_DELAY_SECONDS = max(MIN_DELAY_SECONDS, env_int("MAX_DELAY_SECONDS", 96))
 
-DEFAULT_FOLDERS = ["musas", "traviesas", "mk"]
+DEFAULT_FOLDERS = ["musas", "traviesas", "mk", "HARLEY", "TAMMY", "BABIES", "PERIS", "SUGAR", "MAE", "AMOR PROPIO"]
 MEDIA_DIR = Path("/tmp/datos_envio/media")
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
