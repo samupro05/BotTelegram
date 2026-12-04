@@ -1,0 +1,362 @@
+import asyncio
+import inspect
+import logging
+import os
+import random
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from telethon import TelegramClient, functions, types
+from telethon.errors import (
+    ChatWriteForbiddenError,
+    FloodWaitError,
+    SlowModeWaitError,
+    UserBannedInChannelError,
+)
+from telethon.sessions import StringSession
+
+
+def load_dotenv_file(env_path: Path = Path(".env")) -> None:
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+load_dotenv_file()
+
+
+def env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+API_ID = env_int("TG_API_ID", 0)
+API_HASH = os.getenv("TG_API_HASH", "").strip()
+SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
+
+SOURCE_GROUP = os.getenv("SOURCE_GROUP", "").strip()
+SOURCE_TOPIC_NAME = os.getenv("SOURCE_TOPIC_NAME", "spam").strip()
+SOURCE_TOPIC_ID = env_int("SOURCE_TOPIC_ID", 0)
+
+CYCLE_SECONDS = max(10, env_int("CYCLE_SECONDS", 3601))
+MIN_DELAY_SECONDS = max(1, env_int("MIN_DELAY_SECONDS", 60))
+MAX_DELAY_SECONDS = max(MIN_DELAY_SECONDS, env_int("MAX_DELAY_SECONDS", 115))
+
+DEFAULT_FOLDERS = ["musas", "traviesas", "mk"]
+MEDIA_DIR = Path("/tmp/datos_envio/media")
+MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+
+recent_logs: deque[str] = deque(maxlen=200)
+
+
+class MemoryLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        recent_logs.append(self.format(record))
+
+
+log = logging.getLogger("render_worker")
+log.setLevel(logging.INFO)
+if not any(isinstance(h, MemoryLogHandler) for h in log.handlers):
+    formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    handler = MemoryLogHandler()
+    handler.setFormatter(formatter)
+    log.addHandler(handler)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+class CampaignWorker:
+    def __init__(self) -> None:
+        self.client: TelegramClient | None = None
+        self.task: asyncio.Task | None = None
+        self.paused: bool = False
+        self.index: int = 0
+        self.items: list[dict[str, Any]] = []
+        self.folders_count: dict[str, int] = {}
+        self.target_folders: list[str] = list(DEFAULT_FOLDERS)
+        self.last_run: str | None = None
+        self.last_error: str | None = None
+
+    def status_dict(self) -> dict[str, Any]:
+        total_items = len(self.items)
+        current_idx = (self.index % total_items) if total_items else 0
+        current_item = self.items[current_idx] if total_items else None
+        return {
+            "running": self.task is not None and not self.task.done(),
+            "paused": self.paused,
+            "index": current_idx,
+            "total_items": total_items,
+            "current_msg_id": current_item["msg_id"] if current_item else None,
+            "target_folders": self.target_folders,
+            "folders_count": self.folders_count,
+            "cycle_seconds": CYCLE_SECONDS,
+            "min_delay_seconds": MIN_DELAY_SECONDS,
+            "max_delay_seconds": MAX_DELAY_SECONDS,
+            "last_run": self.last_run,
+            "last_error": self.last_error,
+        }
+
+    async def wait_if_paused(self) -> None:
+        while self.paused:
+            await asyncio.sleep(2)
+
+    def build_entities(self, raw_entities: list[dict], msg_id: Any) -> list:
+        entities = []
+        for ent_dict in raw_entities:
+            try:
+                d = dict(ent_dict)
+                cls_name = d.pop("_", None) or d.pop("class_name", None)
+                if not cls_name:
+                    continue
+                cls = getattr(types, cls_name, None)
+                if cls is None:
+                    continue
+                sig = inspect.signature(cls.__init__)
+                valid_params = {
+                    k: v for k, v in d.items()
+                    if k in sig.parameters and k != "self"
+                }
+                entities.append(cls(**valid_params))
+            except Exception as exc:
+                log.warning(f"No se pudo reconstruir entidad en msg_id={msg_id}: {exc}")
+        return entities
+
+    async def resolve_topic_id(self, source_entity) -> int | None:
+        if SOURCE_TOPIC_ID > 0:
+            return SOURCE_TOPIC_ID
+        try:
+            res = await self.client(
+                functions.messages.GetForumTopicsRequest(
+                    peer=source_entity,
+                    offset_date=0,
+                    offset_id=0,
+                    offset_topic=0,
+                    limit=100,
+                )
+            )
+            for topic in getattr(res, "topics", []):
+                if (getattr(topic, "title", "") or "").strip().lower() == SOURCE_TOPIC_NAME.lower():
+                    return topic.id
+        except Exception as exc:
+            log.warning(f"No se pudo obtener topic '{SOURCE_TOPIC_NAME}': {exc}")
+        return None
+
+    async def sync_items(self) -> list[dict[str, Any]]:
+        assert self.client is not None
+        peer_arg: int | str = int(SOURCE_GROUP) if SOURCE_GROUP.lstrip("-").isdigit() else SOURCE_GROUP
+        source_entity = await self.client.get_entity(peer_arg)
+        topic_id = await self.resolve_topic_id(source_entity)
+
+        valid_topic_id = (
+            topic_id
+            if isinstance(topic_id, int) and 0 < topic_id <= 2147483647
+            else None
+        )
+        if topic_id is not None and valid_topic_id is None:
+            log.warning(f"topic_id={topic_id} fuera de rango int32; se leerán mensajes del grupo sin reply_to.")
+
+        kwargs: dict[str, Any] = {"limit": 200, "reverse": True}
+        if valid_topic_id:
+            kwargs["reply_to"] = valid_topic_id
+
+        known_ids = {it["msg_id"] for it in self.items}
+
+        async def _collect_messages(iter_kwargs: dict[str, Any]) -> None:
+            async for msg in self.client.iter_messages(source_entity, **iter_kwargs):
+                if msg.id in known_ids or not msg.photo:
+                    continue
+                file_path = MEDIA_DIR / f"foto_{msg.id}.jpg"
+                await self.client.download_media(msg.photo, file=str(file_path))
+                entities_raw = [ent.to_dict() for ent in (msg.entities or [])]
+                self.items.append({
+                    "msg_id": msg.id,
+                    "file": str(file_path),
+                    "text": msg.message or "",
+                    "entities": entities_raw,
+                })
+                known_ids.add(msg.id)
+                log.info(f"Foto sincronizada desde '{SOURCE_TOPIC_NAME}' (msg_id={msg.id})")
+
+        try:
+            await _collect_messages(kwargs)
+        except Exception as exc:
+            if "reply_to" in kwargs and ("2147483647" in str(exc) or "struct.error" in str(exc)):
+                log.warning(f"Fallo con reply_to={valid_topic_id} ({exc}). Reintentando sin reply_to.")
+                kwargs.pop("reply_to", None)
+                await _collect_messages(kwargs)
+            else:
+                raise
+
+        return self.items
+
+    async def get_folder_groups(self) -> dict[str, list[tuple[object, str]]]:
+        assert self.client is not None
+        filters_res = None
+        dialogs = None
+
+        for attempt in range(1, 4):
+            try:
+                filters_res = await self.client(functions.messages.GetDialogFiltersRequest())
+                dialogs = await self.client.get_dialogs(limit=None)
+                break
+            except Exception as exc:
+                if attempt < 3:
+                    wait_s = attempt * 4
+                    log.warning(f"Intento {attempt}/3 falló al leer carpetas/diálogos ({exc}). Reintentando en {wait_s}s...")
+                    await asyncio.sleep(wait_s)
+                else:
+                    raise
+
+        raw_filters = (
+            getattr(filters_res, "filters", filters_res)
+            if not isinstance(filters_res, list)
+            else filters_res
+        )
+        by_raw_id: dict[int, tuple[object, str]] = {}
+        for d in dialogs or []:
+            if d.is_group or d.is_channel:
+                eid = getattr(d.entity, "id", None)
+                if eid is not None:
+                    by_raw_id[abs(int(eid))] = (d.entity, d.name or str(eid))
+
+        wanted = {f.strip().lower() for f in self.target_folders if f.strip()}
+        result_map: dict[str, list[tuple[object, str]]] = {}
+        summary: dict[str, int] = {}
+
+        for flt in raw_filters:
+            title_obj = getattr(flt, "title", None)
+            folder_name = (title_obj.text if hasattr(title_obj, "text") else str(title_obj or "")).strip()
+            if not folder_name:
+                continue
+            if wanted and folder_name.lower() not in wanted:
+                continue
+
+            raw_peers = (
+                list(getattr(flt, "include_peers", []) or [])
+                + list(getattr(flt, "pinned_peers", []) or [])
+            )
+            group_list: list[tuple[object, str]] = []
+            seen: set[int] = set()
+            for peer in raw_peers:
+                raw_pid = (
+                    getattr(peer, "channel_id", None)
+                    or getattr(peer, "chat_id", None)
+                    or getattr(peer, "user_id", None)
+                )
+                if raw_pid is not None and abs(int(raw_pid)) in by_raw_id:
+                    key = abs(int(raw_pid))
+                    if key not in seen:
+                        group_list.append(by_raw_id[key])
+                        seen.add(key)
+                    continue
+                try:
+                    ent = await self.client.get_entity(peer)
+                    eid = getattr(ent, "id", None)
+                    if eid is not None and abs(int(eid)) not in seen:
+                        group_list.append((ent, getattr(ent, "title", None) or str(eid)))
+                        seen.add(abs(int(eid)))
+                except Exception as exc:
+                    log.warning(f"No se pudo resolver chat en '{folder_name}': {exc}")
+
+            result_map[folder_name] = group_list
+            summary[folder_name] = len(group_list)
+
+        self.folders_count = summary
+        return result_map
+    
+    async def send_to_folder(self, folder_name: str, groups: list[tuple[object, str]], item: dict[str, Any]) -> None:
+        assert self.client is not None
+        file_path = Path(item["file"])
+        if not groups or not file_path.exists():
+            return
+
+        caption = item.get("text") or ""
+        entities = self.build_entities(item.get("entities") or [], item.get("msg_id"))
+
+        for idx, (peer, gname) in enumerate(groups):
+            await self.wait_if_paused()
+            try:
+                await self.client.send_file(
+                    entity=peer,
+                    file=str(file_path),
+                    caption=caption or None,
+                    formatting_entities=entities or None,
+                )
+                log.info(f"Enviado a '{gname}' [{folder_name}]")
+            except (ChatWriteForbiddenError, UserBannedInChannelError, SlowModeWaitError) as exc:
+                log.error(f"Error en '{gname}' [{folder_name}]: {exc}")
+            except FloodWaitError as exc:
+                log.error(f"FloodWait en '{gname}' [{folder_name}]: {exc.seconds}s")
+                await asyncio.sleep(min(exc.seconds + 2, 300))
+            except Exception as exc:
+                log.error(f"Error inesperado en '{gname}' [{folder_name}]: {exc}")
+
+            if idx < len(groups) - 1:
+                await asyncio.sleep(random.randint(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS))
+
+    async def loop(self) -> None:
+        if not API_ID or not API_HASH or not SESSION_STRING or not SOURCE_GROUP:
+            self.last_error = "Faltan TG_API_ID, TG_API_HASH, TG_SESSION_STRING o SOURCE_GROUP"
+            log.error(self.last_error)
+            return
+
+        self.client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+        await self.client.connect()
+        if not await self.client.is_user_authorized():
+            self.last_error = "La StringSession no está autorizada"
+            log.error(self.last_error)
+            return
+
+        log.info("Worker conectado a Telegram con StringSession.")
+        self.last_error = None
+
+        while True:
+            try:
+                await self.wait_if_paused()
+
+                items = await self.sync_items()
+                folders = await self.get_folder_groups()
+                if items and folders:
+                    idx = self.index % len(items)
+                    current = items[idx]
+                    self.last_run = datetime.now(timezone.utc).isoformat()
+                    log.info(f"Iniciando tanda #{idx + 1}/{len(items)} (msg_id={current['msg_id']})")
+                    for fname, grps in folders.items():
+                        await self.wait_if_paused()
+                        await self.send_to_folder(fname, grps, current)
+                    self.index = (idx + 1) % len(items)
+            except Exception as exc:
+                self.last_error = str(exc)
+                log.error(f"Error en ciclo: {exc}")
+
+            await asyncio.sleep(CYCLE_SECONDS)
+
+    async def start(self) -> None:
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.loop())
+
+    async def stop(self) -> None:
+        if self.task and not self.task.done():
+            self.task.cancel()
+        if self.client and self.client.is_connected():
+            await self.client.disconnect()
+
+
+worker = CampaignWorker()
