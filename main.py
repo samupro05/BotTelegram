@@ -22,6 +22,10 @@ class SettingsPayload(BaseModel):
     max_delay_seconds: int = Field(ge=1, le=3600)
 
 
+class TextPayload(BaseModel):
+    text: str = ""
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await worker.start()
@@ -60,6 +64,14 @@ async def get_status():
 @app.get("/items")
 async def get_items():
     return {"items": worker.list_items()}
+
+
+@app.patch("/items/{msg_id}")
+async def edit_item_text(msg_id: int, payload: TextPayload):
+    updated = worker.update_item_text(msg_id, payload.text)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Publicación no encontrada en la cola")
+    return {"ok": True, "item": updated}
 
 
 @app.delete("/items/{msg_id}")

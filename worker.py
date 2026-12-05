@@ -209,6 +209,19 @@ class CampaignWorker:
             log.info(f"Publicación eliminada desde el panel (msg_id={msg_id}). Restantes: {len(self.items)}")
         return deleted
 
+
+    def update_item_text(self, msg_id: int, new_text: str) -> dict[str, Any] | None:
+        cleaned_text = new_text or ""
+        rendered_html = html.escape(cleaned_text).replace("\n", "<br/>")
+        for idx, item in enumerate(self.items):
+            if item["msg_id"] == msg_id:
+                item["text"] = cleaned_text
+                item["html_text"] = rendered_html
+                item["entities"] = []
+                log.info(f"Texto actualizado desde el panel para msg_id={msg_id}")
+                return self._serialize_item(item, idx)
+        return None
+
     def get_media_path(self, msg_id: int) -> Path | None:
         for it in self.items:
             if it["msg_id"] == msg_id:
