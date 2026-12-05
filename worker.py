@@ -129,6 +129,26 @@ class CampaignWorker:
             "last_error": self.last_error,
         }
 
+    async def ensure_connected(self, force_reconnect: bool = False) -> None:
+        if not API_ID or not API_HASH or not SESSION_STRING:
+            raise RuntimeError("Faltan TG_API_ID, TG_API_HASH o TG_SESSION_STRING")
+
+        if self.client is None:
+            self.client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+
+        if force_reconnect or not self.client.is_connected():
+            log.warning("Reconectando cliente de Telegram con StringSession...")
+            try:
+                if self.client.is_connected():
+                    await self.client.disconnect()
+            except Exception:
+                pass
+            self.client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+            await self.client.connect()
+
+        if not await self.client.is_user_authorized():
+            raise RuntimeError("La StringSession no está autorizada")
+
     async def wait_if_paused(self) -> None:
         while self.paused:
             await asyncio.sleep(2)
@@ -155,6 +175,7 @@ class CampaignWorker:
         return entities
 
     async def resolve_topic_id(self, source_entity) -> int | None:
+        assert self.client is not None
         if SOURCE_TOPIC_ID > 0:
             return SOURCE_TOPIC_ID
         try:
@@ -175,6 +196,7 @@ class CampaignWorker:
         return None
 
     async def sync_items(self) -> list[dict[str, Any]]:
+        await self.ensure_connected()
         assert self.client is not None
         peer_arg: int | str = int(SOURCE_GROUP) if SOURCE_GROUP.lstrip("-").isdigit() else SOURCE_GROUP
         source_entity = await self.client.get_entity(peer_arg)
@@ -223,12 +245,14 @@ class CampaignWorker:
         return self.items
 
     async def get_folder_groups(self) -> dict[str, list[tuple[object, str]]]:
+        await self.ensure_connected()
         assert self.client is not None
         filters_res = None
         dialogs = None
 
         for attempt in range(1, 4):
             try:
+                await self.ensure_connected()
                 filters_res = await self.client(functions.messages.GetDialogFiltersRequest())
                 dialogs = await self.client.get_dialogs(limit=None)
                 break
@@ -236,6 +260,7 @@ class CampaignWorker:
                 if attempt < 3:
                     wait_s = attempt * 4
                     log.warning(f"Intento {attempt}/3 falló al leer carpetas/diálogos ({exc}). Reintentando en {wait_s}s...")
+                    await self.ensure_connected(force_reconnect=True)
                     await asyncio.sleep(wait_s)
                 else:
                     raise
@@ -338,8 +363,22 @@ class CampaignWorker:
                     queue.append(entry)
         return queue
 
-    async def send_interleaved(self, folders: dict[str, list[tuple[object, str]]], item: dict[str, Any]) -> None:
+    async def _send_single(
+        self,
+        peer: object,
+        file_path: Path,
+        caption: str,
+        entities: list,
+    ) -> None:
         assert self.client is not None
+        await self.client.send_file(
+            entity=peer,
+            file=str(file_path),
+            caption=caption or None,
+            formatting_entities=entities or None,
+        )
+
+    async def send_interleaved(self, folders: dict[str, list[tuple[object, str]]], item: dict[str, Any]) -> None:
         file_path = Path(item["file"])
         if not folders or not file_path.exists():
             return
@@ -354,12 +393,8 @@ class CampaignWorker:
         for idx, (folder_name, peer, gname) in enumerate(queue):
             await self.wait_if_paused()
             try:
-                await self.client.send_file(
-                    entity=peer,
-                    file=str(file_path),
-                    caption=caption or None,
-                    formatting_entities=entities or None,
-                )
+                await self.ensure_connected()
+                await self._send_single(peer, file_path, caption, entities)
                 log.info(f"Enviado a '{gname}' [{folder_name}]")
             except (ChatWriteForbiddenError, UserBannedInChannelError, SlowModeWaitError) as exc:
                 log.error(f"Error en '{gname}' [{folder_name}]: {exc}")
@@ -367,7 +402,16 @@ class CampaignWorker:
                 log.error(f"FloodWait en '{gname}' [{folder_name}]: {exc.seconds}s")
                 await asyncio.sleep(min(exc.seconds + 2, 300))
             except Exception as exc:
-                log.error(f"Error inesperado en '{gname}' [{folder_name}]: {exc}")
+                if "disconnected" in str(exc).lower() or not (self.client and self.client.is_connected()):
+                    log.warning(f"Desconexión detectada en '{gname}' [{folder_name}]. Reconectando y reintentando...")
+                    try:
+                        await self.ensure_connected(force_reconnect=True)
+                        await self._send_single(peer, file_path, caption, entities)
+                        log.info(f"Enviado tras reconexión a '{gname}' [{folder_name}]")
+                    except Exception as retry_exc:
+                        log.error(f"Error tras reconexión en '{gname}' [{folder_name}]: {retry_exc}")
+                else:
+                    log.error(f"Error inesperado en '{gname}' [{folder_name}]: {exc}")
 
             if idx < len(queue) - 1:
                 await asyncio.sleep(random.randint(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS))
@@ -378,10 +422,10 @@ class CampaignWorker:
             log.error(self.last_error)
             return
 
-        self.client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-        await self.client.connect()
-        if not await self.client.is_user_authorized():
-            self.last_error = "La StringSession no está autorizada"
+        try:
+            await self.ensure_connected()
+        except Exception as exc:
+            self.last_error = str(exc)
             log.error(self.last_error)
             return
 
@@ -402,9 +446,14 @@ class CampaignWorker:
                     log.info(f"Iniciando tanda #{idx + 1}/{len(items)} (msg_id={current['msg_id']}) en modo intercalado")
                     await self.send_interleaved(folders, current)
                     self.index = (idx + 1) % len(items)
+                self.last_error = None
             except Exception as exc:
                 self.last_error = str(exc)
                 log.error(f"Error en ciclo: {exc}")
+                try:
+                    await self.ensure_connected(force_reconnect=True)
+                except Exception as conn_exc:
+                    log.error(f"Fallo al reconectar en ciclo: {conn_exc}")
 
             await asyncio.sleep(CYCLE_SECONDS)
 
