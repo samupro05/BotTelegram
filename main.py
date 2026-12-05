@@ -2,8 +2,9 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from worker import DEFAULT_FOLDERS, recent_logs, worker
@@ -13,6 +14,12 @@ log = logging.getLogger("render_worker")
 
 class FoldersPayload(BaseModel):
     folders: list[str] = Field(default_factory=list)
+
+
+class SettingsPayload(BaseModel):
+    cycle_seconds: int = Field(ge=10, le=86400)
+    min_delay_seconds: int = Field(ge=1, le=3600)
+    max_delay_seconds: int = Field(ge=1, le=3600)
 
 
 @asynccontextmanager
@@ -50,9 +57,22 @@ async def get_status():
     return worker.status_dict()
 
 
+@app.get("/items")
+async def get_items():
+    return {"items": worker.list_items()}
+
+
+@app.get("/media/{msg_id}")
+async def get_media(msg_id: int):
+    media_path = worker.get_media_path(msg_id)
+    if not media_path:
+        raise HTTPException(status_code=404, detail="Imagen no encontrada")
+    return FileResponse(media_path, media_type="image/jpeg")
+
+
 @app.get("/logs")
-async def get_logs(limit: int = 80):
-    safe_limit = max(1, min(limit, 200))
+async def get_logs(limit: int = 120):
+    safe_limit = max(1, min(limit, 300))
     lines = list(recent_logs)[-safe_limit:]
     return {"logs": lines}
 
@@ -79,5 +99,41 @@ async def set_folders(payload: FoldersPayload):
     log.info(f"Carpetas objetivo actualizadas: {worker.target_folders}")
     return {
         "target_folders": worker.target_folders,
+        "folders_count": counts,
+    }
+
+
+@app.post("/settings")
+async def update_settings(payload: SettingsPayload):
+    min_d = max(1, payload.min_delay_seconds)
+    max_d = max(min_d, payload.max_delay_seconds)
+    worker.cycle_seconds = max(10, payload.cycle_seconds)
+    worker.min_delay_seconds = min_d
+    worker.max_delay_seconds = max_d
+    log.info(
+        f"Tiempos actualizados: min={min_d}s, max={max_d}s, ciclo={worker.cycle_seconds}s"
+    )
+    return {
+        "cycle_seconds": worker.cycle_seconds,
+        "min_delay_seconds": worker.min_delay_seconds,
+        "max_delay_seconds": worker.max_delay_seconds,
+    }
+
+
+@app.post("/jump/{index}")
+async def jump_to_tanda(index: int):
+    if not worker.items:
+        raise HTTPException(status_code=400, detail="No hay tandas sincronizadas todavía")
+    worker.index = index % len(worker.items)
+    log.info(f"Tanda cambiada manualmente a #{worker.index + 1}/{len(worker.items)}")
+    return worker.status_dict()
+
+
+@app.post("/sync")
+async def force_sync():
+    items = await worker.sync_items()
+    counts = await worker.refresh_folders_count()
+    return {
+        "total_items": len(items),
         "folders_count": counts,
     }

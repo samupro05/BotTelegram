@@ -1,4 +1,5 @@
 import asyncio
+import html
 import inspect
 import logging
 import os
@@ -16,6 +17,7 @@ from telethon.errors import (
     SlowModeWaitError,
     UserBannedInChannelError,
 )
+from telethon.extensions import html as telethon_html
 from telethon.sessions import StringSession
 
 
@@ -52,9 +54,9 @@ SOURCE_GROUP = os.getenv("SOURCE_GROUP", "").strip()
 SOURCE_TOPIC_NAME = os.getenv("SOURCE_TOPIC_NAME", "spam").strip()
 SOURCE_TOPIC_ID = env_int("SOURCE_TOPIC_ID", 0)
 
-CYCLE_SECONDS = max(10, env_int("CYCLE_SECONDS", 2533))
-MIN_DELAY_SECONDS = max(1, env_int("MIN_DELAY_SECONDS", 47))
-MAX_DELAY_SECONDS = max(MIN_DELAY_SECONDS, env_int("MAX_DELAY_SECONDS", 96))
+DEFAULT_CYCLE_SECONDS = max(10, env_int("CYCLE_SECONDS", 2533))
+DEFAULT_MIN_DELAY = max(1, env_int("MIN_DELAY_SECONDS", 47))
+DEFAULT_MAX_DELAY = max(DEFAULT_MIN_DELAY, env_int("MAX_DELAY_SECONDS", 96))
 
 DEFAULT_FOLDERS = [
     "musas",
@@ -71,7 +73,7 @@ DEFAULT_FOLDERS = [
 MEDIA_DIR = Path("/tmp/datos_envio/media")
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
-recent_logs: deque[str] = deque(maxlen=200)
+recent_logs: deque[str] = deque(maxlen=300)
 
 
 class MemoryLogHandler(logging.Handler):
@@ -103,8 +105,22 @@ class CampaignWorker:
         self.items: list[dict[str, Any]] = []
         self.target_folders: list[str] = list(DEFAULT_FOLDERS)
         self.folders_count: dict[str, int] = {name: 0 for name in DEFAULT_FOLDERS}
+        self.cycle_seconds: int = DEFAULT_CYCLE_SECONDS
+        self.min_delay_seconds: int = DEFAULT_MIN_DELAY
+        self.max_delay_seconds: int = DEFAULT_MAX_DELAY
         self.last_run: str | None = None
         self.last_error: str | None = None
+
+        # Métricas en vivo de la tanda en curso
+        self.sending_active: bool = False
+        self.tanda_sent: int = 0
+        self.tanda_errors: int = 0
+        self.tanda_total: int = 0
+        self.total_sent_session: int = 0
+        self.current_group: str | None = None
+        self.current_folder: str | None = None
+        self.next_action_at: str | None = None
+        self.phase: str = "Iniciando"
 
     def status_dict(self) -> dict[str, Any]:
         total_items = len(self.items)
@@ -117,17 +133,50 @@ class CampaignWorker:
         return {
             "running": self.task is not None and not self.task.done(),
             "paused": self.paused,
+            "phase": "Pausado" if self.paused else self.phase,
+            "sending_active": self.sending_active,
             "index": current_idx,
             "total_items": total_items,
             "current_msg_id": current_item["msg_id"] if current_item else None,
+            "current_item": self._serialize_item(current_item, current_idx) if current_item else None,
             "target_folders": self.target_folders,
             "folders_count": ordered_counts,
-            "cycle_seconds": CYCLE_SECONDS,
-            "min_delay_seconds": MIN_DELAY_SECONDS,
-            "max_delay_seconds": MAX_DELAY_SECONDS,
+            "tanda_sent": self.tanda_sent,
+            "tanda_errors": self.tanda_errors,
+            "tanda_total": self.tanda_total,
+            "total_sent_session": self.total_sent_session,
+            "current_group": self.current_group,
+            "current_folder": self.current_folder,
+            "next_action_at": self.next_action_at,
+            "cycle_seconds": self.cycle_seconds,
+            "min_delay_seconds": self.min_delay_seconds,
+            "max_delay_seconds": self.max_delay_seconds,
             "last_run": self.last_run,
             "last_error": self.last_error,
         }
+
+    def _serialize_item(self, item: dict[str, Any], idx: int) -> dict[str, Any]:
+        return {
+            "index": idx,
+            "tanda_num": idx + 1,
+            "msg_id": item["msg_id"],
+            "text": item.get("text") or "",
+            "html_text": item.get("html_text") or html.escape(item.get("text") or "").replace("\n", "<br/>"),
+            "has_media": Path(item["file"]).exists(),
+            "media_url": f"/media/{item['msg_id']}",
+        }
+
+    def list_items(self) -> list[dict[str, Any]]:
+        return [self._serialize_item(it, i) for i, it in enumerate(self.items)]
+
+    def get_media_path(self, msg_id: int) -> Path | None:
+        for it in self.items:
+            if it["msg_id"] == msg_id:
+                p = Path(it["file"])
+                if p.exists():
+                    return p
+        fallback = MEDIA_DIR / f"foto_{msg_id}.jpg"
+        return fallback if fallback.exists() else None
 
     async def ensure_connected(self, force_reconnect: bool = False) -> None:
         if not API_ID or not API_HASH or not SESSION_STRING:
@@ -151,7 +200,7 @@ class CampaignWorker:
 
     async def wait_if_paused(self) -> None:
         while self.paused:
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
 
     def build_entities(self, raw_entities: list[dict], msg_id: Any) -> list:
         entities = []
@@ -173,6 +222,15 @@ class CampaignWorker:
             except Exception as exc:
                 log.warning(f"No se pudo reconstruir entidad en msg_id={msg_id}: {exc}")
         return entities
+
+    def _render_telegram_html(self, text: str, entities: list) -> str:
+        if not text:
+            return ""
+        try:
+            rendered = telethon_html.unparse(text, entities or [])
+            return rendered.replace("\n", "<br/>")
+        except Exception:
+            return html.escape(text).replace("\n", "<br/>")
 
     async def resolve_topic_id(self, source_entity) -> int | None:
         assert self.client is not None
@@ -198,6 +256,7 @@ class CampaignWorker:
     async def sync_items(self) -> list[dict[str, Any]]:
         await self.ensure_connected()
         assert self.client is not None
+        self.phase = "Sincronizando fotos"
         peer_arg: int | str = int(SOURCE_GROUP) if SOURCE_GROUP.lstrip("-").isdigit() else SOURCE_GROUP
         source_entity = await self.client.get_entity(peer_arg)
         topic_id = await self.resolve_topic_id(source_entity)
@@ -222,11 +281,14 @@ class CampaignWorker:
                     continue
                 file_path = MEDIA_DIR / f"foto_{msg.id}.jpg"
                 await self.client.download_media(msg.photo, file=str(file_path))
-                entities_raw = [ent.to_dict() for ent in (msg.entities or [])]
+                raw_ents = list(msg.entities or [])
+                entities_raw = [ent.to_dict() for ent in raw_ents]
+                text_val = msg.message or ""
                 self.items.append({
                     "msg_id": msg.id,
                     "file": str(file_path),
-                    "text": msg.message or "",
+                    "text": text_val,
+                    "html_text": self._render_telegram_html(text_val, raw_ents),
                     "entities": entities_raw,
                 })
                 known_ids.add(msg.id)
@@ -387,34 +449,62 @@ class CampaignWorker:
         if not queue:
             return
 
+        self.sending_active = True
+        self.phase = "Enviando tanda"
+        self.tanda_sent = 0
+        self.tanda_errors = 0
+        self.tanda_total = len(queue)
+
         caption = item.get("text") or ""
         entities = self.build_entities(item.get("entities") or [], item.get("msg_id"))
 
-        for idx, (folder_name, peer, gname) in enumerate(queue):
-            await self.wait_if_paused()
-            try:
-                await self.ensure_connected()
-                await self._send_single(peer, file_path, caption, entities)
-                log.info(f"Enviado a '{gname}' [{folder_name}]")
-            except (ChatWriteForbiddenError, UserBannedInChannelError, SlowModeWaitError) as exc:
-                log.error(f"Error en '{gname}' [{folder_name}]: {exc}")
-            except FloodWaitError as exc:
-                log.error(f"FloodWait en '{gname}' [{folder_name}]: {exc.seconds}s")
-                await asyncio.sleep(min(exc.seconds + 2, 300))
-            except Exception as exc:
-                if "disconnected" in str(exc).lower() or not (self.client and self.client.is_connected()):
-                    log.warning(f"Desconexión detectada en '{gname}' [{folder_name}]. Reconectando y reintentando...")
-                    try:
-                        await self.ensure_connected(force_reconnect=True)
-                        await self._send_single(peer, file_path, caption, entities)
-                        log.info(f"Enviado tras reconexión a '{gname}' [{folder_name}]")
-                    except Exception as retry_exc:
-                        log.error(f"Error tras reconexión en '{gname}' [{folder_name}]: {retry_exc}")
-                else:
-                    log.error(f"Error inesperado en '{gname}' [{folder_name}]: {exc}")
+        try:
+            for idx, (folder_name, peer, gname) in enumerate(queue):
+                await self.wait_if_paused()
+                self.current_folder = folder_name
+                self.current_group = gname
+                self.next_action_at = None
+                try:
+                    await self.ensure_connected()
+                    await self._send_single(peer, file_path, caption, entities)
+                    self.tanda_sent += 1
+                    self.total_sent_session += 1
+                    log.info(f"Enviado a '{gname}' [{folder_name}]")
+                except (ChatWriteForbiddenError, UserBannedInChannelError, SlowModeWaitError) as exc:
+                    self.tanda_errors += 1
+                    log.error(f"Error en '{gname}' [{folder_name}]: {exc}")
+                except FloodWaitError as exc:
+                    self.tanda_errors += 1
+                    log.error(f"FloodWait en '{gname}' [{folder_name}]: {exc.seconds}s")
+                    await asyncio.sleep(min(exc.seconds + 2, 300))
+                except Exception as exc:
+                    if "disconnected" in str(exc).lower() or not (self.client and self.client.is_connected()):
+                        log.warning(f"Desconexión detectada en '{gname}' [{folder_name}]. Reconectando y reintentando...")
+                        try:
+                            await self.ensure_connected(force_reconnect=True)
+                            await self._send_single(peer, file_path, caption, entities)
+                            self.tanda_sent += 1
+                            self.total_sent_session += 1
+                            log.info(f"Enviado tras reconexión a '{gname}' [{folder_name}]")
+                        except Exception as retry_exc:
+                            self.tanda_errors += 1
+                            log.error(f"Error tras reconexión en '{gname}' [{folder_name}]: {retry_exc}")
+                    else:
+                        self.tanda_errors += 1
+                        log.error(f"Error inesperado en '{gname}' [{folder_name}]: {exc}")
 
-            if idx < len(queue) - 1:
-                await asyncio.sleep(random.randint(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS))
+                if idx < len(queue) - 1:
+                    delay_s = random.randint(self.min_delay_seconds, self.max_delay_seconds)
+                    self.next_action_at = datetime.fromtimestamp(
+                        datetime.now(timezone.utc).timestamp() + delay_s,
+                        tz=timezone.utc,
+                    ).isoformat()
+                    await asyncio.sleep(delay_s)
+        finally:
+            self.sending_active = False
+            self.current_group = None
+            self.current_folder = None
+            self.next_action_at = None
 
     async def loop(self) -> None:
         if not API_ID or not API_HASH or not SESSION_STRING or not SOURCE_GROUP:
@@ -455,7 +545,12 @@ class CampaignWorker:
                 except Exception as conn_exc:
                     log.error(f"Fallo al reconectar en ciclo: {conn_exc}")
 
-            await asyncio.sleep(CYCLE_SECONDS)
+            self.phase = "Esperando siguiente ciclo"
+            self.next_action_at = datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp() + self.cycle_seconds,
+                tz=timezone.utc,
+            ).isoformat()
+            await asyncio.sleep(self.cycle_seconds)
 
     async def start(self) -> None:
         if self.task is None or self.task.done():
