@@ -62,6 +62,14 @@ async def get_items():
     return {"items": worker.list_items()}
 
 
+@app.delete("/items/{msg_id}")
+async def remove_item(msg_id: int):
+    deleted = worker.delete_item(msg_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Publicación no encontrada en la cola")
+    return {"ok": True, "deleted_msg_id": msg_id, "total_items": len(worker.items)}
+
+
 @app.get("/media/{msg_id}")
 async def get_media(msg_id: int):
     media_path = worker.get_media_path(msg_id)
@@ -131,7 +139,7 @@ async def jump_to_tanda(index: int):
 
 @app.post("/sync")
 async def force_sync():
-    items = await worker.sync_items()
+    items = await worker.sync_items(prune_missing=True)
     counts = await worker.refresh_folders_count()
     return {
         "total_items": len(items),

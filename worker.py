@@ -103,6 +103,7 @@ class CampaignWorker:
         self.paused: bool = False
         self.index: int = 0
         self.items: list[dict[str, Any]] = []
+        self.excluded_msg_ids: set[int] = set()
         self.target_folders: list[str] = list(DEFAULT_FOLDERS)
         self.folders_count: dict[str, int] = {name: 0 for name in DEFAULT_FOLDERS}
         self.cycle_seconds: int = DEFAULT_CYCLE_SECONDS
@@ -111,7 +112,6 @@ class CampaignWorker:
         self.last_run: str | None = None
         self.last_error: str | None = None
 
-        # Métricas en vivo de la tanda en curso
         self.sending_active: bool = False
         self.tanda_sent: int = 0
         self.tanda_errors: int = 0
@@ -122,9 +122,16 @@ class CampaignWorker:
         self.next_action_at: str | None = None
         self.phase: str = "Iniciando"
 
+    def _normalize_index(self) -> int:
+        if not self.items:
+            self.index = 0
+            return 0
+        self.index = self.index % len(self.items)
+        return self.index
+
     def status_dict(self) -> dict[str, Any]:
         total_items = len(self.items)
-        current_idx = (self.index % total_items) if total_items else 0
+        current_idx = self._normalize_index() if total_items else 0
         current_item = self.items[current_idx] if total_items else None
         ordered_counts = {
             fname: int(self.folders_count.get(fname, 0))
@@ -168,6 +175,39 @@ class CampaignWorker:
 
     def list_items(self) -> list[dict[str, Any]]:
         return [self._serialize_item(it, i) for i, it in enumerate(self.items)]
+
+    def delete_item(self, msg_id: int) -> bool:
+        current_msg_id = None
+        if self.items:
+            cur_idx = self._normalize_index()
+            current_msg_id = self.items[cur_idx]["msg_id"]
+
+        before_len = len(self.items)
+        removed_items = [it for it in self.items if it["msg_id"] == msg_id]
+        self.items = [it for it in self.items if it["msg_id"] != msg_id]
+        self.excluded_msg_ids.add(msg_id)
+
+        for it in removed_items:
+            try:
+                p = Path(it["file"])
+                if p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+
+        if self.items:
+            if current_msg_id is not None and current_msg_id != msg_id:
+                new_idx = next((i for i, it in enumerate(self.items) if it["msg_id"] == current_msg_id), 0)
+                self.index = new_idx
+            else:
+                self._normalize_index()
+        else:
+            self.index = 0
+
+        deleted = len(self.items) < before_len
+        if deleted:
+            log.info(f"Publicación eliminada desde el panel (msg_id={msg_id}). Restantes: {len(self.items)}")
+        return deleted
 
     def get_media_path(self, msg_id: int) -> Path | None:
         for it in self.items:
@@ -253,7 +293,7 @@ class CampaignWorker:
             log.warning(f"No se pudo obtener topic '{SOURCE_TOPIC_NAME}': {exc}")
         return None
 
-    async def sync_items(self) -> list[dict[str, Any]]:
+    async def sync_items(self, prune_missing: bool = True) -> list[dict[str, Any]]:
         await self.ensure_connected()
         assert self.client is not None
         self.phase = "Sincronizando fotos"
@@ -273,26 +313,18 @@ class CampaignWorker:
         if valid_topic_id:
             kwargs["reply_to"] = valid_topic_id
 
-        known_ids = {it["msg_id"] for it in self.items}
+        current_msg_id = None
+        if self.items:
+            current_msg_id = self.items[self._normalize_index()]["msg_id"]
+
+        existing_by_id: dict[int, dict[str, Any]] = {it["msg_id"]: it for it in self.items}
+        fetched_msgs: list[Any] = []
 
         async def _collect_messages(iter_kwargs: dict[str, Any]) -> None:
+            fetched_msgs.clear()
             async for msg in self.client.iter_messages(source_entity, **iter_kwargs):
-                if msg.id in known_ids or not msg.photo:
-                    continue
-                file_path = MEDIA_DIR / f"foto_{msg.id}.jpg"
-                await self.client.download_media(msg.photo, file=str(file_path))
-                raw_ents = list(msg.entities or [])
-                entities_raw = [ent.to_dict() for ent in raw_ents]
-                text_val = msg.message or ""
-                self.items.append({
-                    "msg_id": msg.id,
-                    "file": str(file_path),
-                    "text": text_val,
-                    "html_text": self._render_telegram_html(text_val, raw_ents),
-                    "entities": entities_raw,
-                })
-                known_ids.add(msg.id)
-                log.info(f"Foto sincronizada desde '{SOURCE_TOPIC_NAME}' (msg_id={msg.id})")
+                if msg.photo and msg.id not in self.excluded_msg_ids:
+                    fetched_msgs.append(msg)
 
         try:
             await _collect_messages(kwargs)
@@ -303,6 +335,74 @@ class CampaignWorker:
                 await _collect_messages(kwargs)
             else:
                 raise
+
+        fetched_ids = {m.id for m in fetched_msgs}
+        rebuilt_items: list[dict[str, Any]] = []
+        added_count = 0
+        updated_count = 0
+
+        for msg in fetched_msgs:
+            raw_ents = list(msg.entities or [])
+            entities_raw = [ent.to_dict() for ent in raw_ents]
+            text_val = msg.message or ""
+            rendered_html = self._render_telegram_html(text_val, raw_ents)
+
+            if msg.id in existing_by_id:
+                prev = existing_by_id[msg.id]
+                file_path = Path(prev["file"])
+                if not file_path.exists():
+                    await self.client.download_media(msg.photo, file=str(file_path))
+                if prev.get("text") != text_val or prev.get("html_text") != rendered_html:
+                    updated_count += 1
+                rebuilt_items.append({
+                    "msg_id": msg.id,
+                    "file": str(file_path),
+                    "text": text_val,
+                    "html_text": rendered_html,
+                    "entities": entities_raw,
+                })
+            else:
+                file_path = MEDIA_DIR / f"foto_{msg.id}.jpg"
+                await self.client.download_media(msg.photo, file=str(file_path))
+                rebuilt_items.append({
+                    "msg_id": msg.id,
+                    "file": str(file_path),
+                    "text": text_val,
+                    "html_text": rendered_html,
+                    "entities": entities_raw,
+                })
+                added_count += 1
+
+        removed_ids = [mid for mid in existing_by_id if mid not in fetched_ids]
+        if prune_missing:
+            for mid in removed_ids:
+                try:
+                    p = Path(existing_by_id[mid]["file"])
+                    if p.exists():
+                        p.unlink()
+                except Exception:
+                    pass
+            self.items = rebuilt_items
+        else:
+            for it in rebuilt_items:
+                if it["msg_id"] not in existing_by_id:
+                    self.items.append(it)
+
+        if self.items:
+            if current_msg_id is not None:
+                found_idx = next((i for i, it in enumerate(self.items) if it["msg_id"] == current_msg_id), None)
+                self.index = found_idx if found_idx is not None else self._normalize_index()
+            else:
+                self._normalize_index()
+        else:
+            self.index = 0
+
+        if added_count or updated_count or (prune_missing and removed_ids):
+            log.info(
+                f"Sincronización en '{SOURCE_TOPIC_NAME}': +{added_count} nuevas, "
+                f"~{updated_count} actualizadas, -{len(removed_ids) if prune_missing else 0} eliminadas. "
+                f"Total: {len(self.items)}"
+            )
 
         return self.items
 
@@ -527,15 +627,16 @@ class CampaignWorker:
             try:
                 await self.wait_if_paused()
 
-                items = await self.sync_items()
+                items = await self.sync_items(prune_missing=True)
                 folders = await self.get_folder_groups()
                 if items and folders:
-                    idx = self.index % len(items)
+                    idx = self._normalize_index()
                     current = items[idx]
                     self.last_run = datetime.now(timezone.utc).isoformat()
                     log.info(f"Iniciando tanda #{idx + 1}/{len(items)} (msg_id={current['msg_id']}) en modo intercalado")
                     await self.send_interleaved(folders, current)
-                    self.index = (idx + 1) % len(items)
+                    if self.items:
+                        self.index = (idx + 1) % len(self.items)
                 self.last_error = None
             except Exception as exc:
                 self.last_error = str(exc)
