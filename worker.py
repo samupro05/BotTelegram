@@ -4,6 +4,7 @@ import inspect
 import logging
 import os
 import random
+from welcome_manager import welcome_manager
 from collections import deque
 from datetime import datetime, timezone
 from itertools import zip_longest
@@ -250,6 +251,7 @@ class CampaignWorker:
 
         if not await self.client.is_user_authorized():
             raise RuntimeError("La StringSession no está autorizada")
+        welcome_manager.attach_client(self.client, self.ensure_connected)
 
     async def wait_if_paused(self) -> None:
         while self.paused:

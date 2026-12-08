@@ -1,5 +1,6 @@
 import logging
 import os
+from welcome_manager import welcome_manager
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -157,3 +158,61 @@ async def force_sync():
         "total_items": len(items),
         "folders_count": counts,
     }
+
+class WelcomeConfigPayload(BaseModel):
+    channel: str | None = None
+    enabled: bool | None = None
+    min_interval: int | None = Field(default=None, ge=5, le=3600)
+    max_interval: int | None = Field(default=None, ge=5, le=3600)
+    batch_limit: int | None = Field(default=None, ge=1, le=500)
+    welcome_text: str | None = None
+
+
+class WelcomeLinkTogglePayload(BaseModel):
+    url: str
+    enabled: bool | None = None
+
+
+@app.get("/welcome/status")
+async def get_welcome_status():
+    return welcome_manager.status_dict()
+
+
+@app.post("/welcome/config")
+async def save_welcome_config(payload: WelcomeConfigPayload):
+    return welcome_manager.update_config(
+        channel=payload.channel,
+        enabled=payload.enabled,
+        min_interval=payload.min_interval,
+        max_interval=payload.max_interval,
+        batch_limit=payload.batch_limit,
+        welcome_text=payload.welcome_text,
+    )
+
+
+@app.post("/welcome/links/sync")
+async def sync_welcome_links(payload: WelcomeConfigPayload | None = None):
+    try:
+        links = await welcome_manager.fetch_channel_invites(
+            channel_override=payload.channel if payload else None
+        )
+        return {"ok": True, "links": links}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/welcome/links/toggle")
+async def toggle_welcome_link(payload: WelcomeLinkTogglePayload):
+    updated = welcome_manager.toggle_link(payload.url, payload.enabled)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Enlace no encontrado")
+    return {"ok": True, "link": updated}
+
+
+@app.post("/welcome/sync-joins")
+async def sync_recent_welcome_joins():
+    try:
+        added = await welcome_manager.sync_recent_admin_joins()
+        return {"ok": True, "added": added, "pending_count": len(welcome_manager.pending_queue)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
