@@ -55,6 +55,7 @@ class WelcomeLinkManager:
         self.pending_queue: deque[dict[str, Any]] = deque()
         self.recipients: list[dict[str, Any]] = []
         self.sent_user_ids: set[int] = set()
+        self.processed_admin_event_ids: set[int] = set()
         self.logs: deque[str] = deque(maxlen=250)
 
         # Métricas en vivo
@@ -63,6 +64,7 @@ class WelcomeLinkManager:
         self.next_send_at: str | None = None
         self.sent_in_round: int = 0
         self.last_error: str | None = None
+        self._last_poll_ts: float = 0.0
 
         self._load_state()
 
@@ -93,7 +95,7 @@ class WelcomeLinkManager:
             self.sent_user_ids = {
                 int(r["user_id"])
                 for r in self.recipients
-                if r.get("status") in ("sent", "replied") and r.get("user_id")
+                if r.get("status") in ("sent", "replied", "error") and r.get("user_id")
             }
         except Exception as exc:
             log.warning(f"No se pudo cargar welcome_state.json: {exc}")
@@ -203,6 +205,7 @@ class WelcomeLinkManager:
                 "url": url,
                 "joined_count": int(getattr(inv, "usage", 0) or 0),
                 "revoked": revoked,
+                "request_needed": bool(getattr(inv, "request_needed", False)),
                 "enabled": bool(prev.get("enabled", False)) and not revoked,
             }
 
@@ -262,6 +265,27 @@ class WelcomeLinkManager:
             .replace("{enlace}", link_label)
         )
 
+    def _match_link_config(self, invite_url: str, invite_title: str | None = None) -> dict[str, Any] | None:
+        key = _invite_key(invite_url)
+        if key in self.links:
+            return self.links[key]
+
+        # Comparación flexible por sufijo del hash (+XXXX o joinchat/XXXX)
+        slug = key.rsplit("/", 1)[-1]
+        if slug:
+            for stored_url, cfg in self.links.items():
+                if stored_url.endswith(slug):
+                    return cfg
+
+        # Respaldo por título exacto del enlace
+        if invite_title:
+            clean_title = invite_title.strip().lower()
+            for cfg in self.links.values():
+                if (cfg.get("label") or "").strip().lower() == clean_title:
+                    return cfg
+
+        return None
+
     def _enqueue_member(
         self,
         user_obj: Any,
@@ -272,10 +296,13 @@ class WelcomeLinkManager:
             return False
 
         uid = int(user_obj.id)
-        key = _invite_key(invite_url)
-        link_cfg = self.links.get(key)
+        link_cfg = self._match_link_config(invite_url, invite_title)
 
-        if not link_cfg or not link_cfg.get("enabled"):
+        if not link_cfg:
+            self._log("WARNING", f"Ingreso detectado por enlace no registrado ({invite_title or invite_url}). Pulsa 'Cargar enlaces'.")
+            return False
+
+        if not link_cfg.get("enabled"):
             return False
 
         if uid in self.sent_user_ids or any(q["user_id"] == uid for q in self.pending_queue):
@@ -292,7 +319,7 @@ class WelcomeLinkManager:
             "full_name": full_name,
             "first_name": first_name or full_name,
             "username": username,
-            "link_url": key,
+            "link_url": link_cfg["url"],
             "link_label": label,
             "joined_at": _now_iso(),
         }
@@ -319,14 +346,14 @@ class WelcomeLinkManager:
         invite_url = _invite_key(getattr(invite_obj, "link", "") if invite_obj else "")
         invite_title = getattr(invite_obj, "title", None) if invite_obj else None
 
-        if not invite_url:
+        if not invite_url and not invite_title:
             return
 
         users = await event.get_users()
         for u in users or []:
             self._enqueue_member(u, invite_url, invite_title)
 
-    async def sync_recent_admin_joins(self) -> int:
+    async def sync_recent_admin_joins(self, silent: bool = False) -> int:
         entity = await self._resolve_channel_entity()
         assert self.client is not None
 
@@ -337,24 +364,269 @@ class WelcomeLinkManager:
                 max_id=0,
                 min_id=0,
                 limit=50,
-                events_filter=types.ChannelAdminLogEventsFilter(join=True),
+                events_filter=types.ChannelAdminLogEventsFilter(join=True, invites=True),
             )
         )
         users_by_id = {u.id: u for u in getattr(res, "users", [])}
         added = 0
 
         for ev in reversed(getattr(res, "events", [])):
+            if ev.id in self.processed_admin_event_ids:
+                continue
+            self.processed_admin_event_ids.add(ev.id)
+
             act = getattr(ev, "action", None)
-            if isinstance(act, types.ChannelAdminLogEventActionParticipantJoinByInvite):
-                inv = getattr(act, "invite", None)
+            inv = getattr(act, "invite", None)
+            if inv is not None:
                 url = _invite_key(getattr(inv, "link", ""))
                 title = getattr(inv, "title", None)
                 user_obj = users_by_id.get(ev.user_id)
-                if url and user_obj and self._enqueue_member(user_obj, url, title):
+                if (url or title) and user_obj and self._enqueue_member(user_obj, url, title):
                     added += 1
 
-        self._log("INFO", f"Revisión de ingresos recientes: {added} miembros nuevos añadidos a la cola.")
+        if not silent or added > 0:
+            self._log("INFO", f"Revisión de canal: {added} miembros nuevos añadidos a la cola.")
         return added
+
+
+    async def fetch_invite_importers(self, url: str, limit: int = 100) -> list[dict[str, Any]]:
+        key = _invite_key(url)
+        entity = await self._resolve_channel_entity()
+        assert self.client is not None
+
+        res = await self.client(
+            functions.messages.GetChatInviteImportersRequest(
+                peer=entity,
+                link=key,
+                offset_date=0,
+                offset_user=types.InputUserEmpty(),
+                limit=min(max(1, limit), 100),
+            )
+        )
+
+        users_by_id = {u.id: u for u in getattr(res, "users", [])}
+        queued_ids = {int(q["user_id"]) for q in self.pending_queue}
+        link_cfg = self.links.get(key, {})
+        link_label = link_cfg.get("label") or "Enlace"
+
+        importers_list: list[dict[str, Any]] = []
+        for imp in getattr(res, "importers", []):
+            uid = int(imp.user_id)
+            u = users_by_id.get(uid)
+            if not u or getattr(u, "bot", False):
+                continue
+
+            first_name = getattr(u, "first_name", "") or ""
+            last_name = getattr(u, "last_name", "") or ""
+            full_name = f"{first_name} {last_name}".strip() or f"Usuario {uid}"
+            username = getattr(u, "username", None)
+            joined_dt = getattr(imp, "date", None)
+            joined_iso = joined_dt.isoformat() if isinstance(joined_dt, datetime) else None
+
+            already_sent = uid in self.sent_user_ids
+            in_queue = uid in queued_ids
+
+            importers_list.append({
+                "user_id": uid,
+                "full_name": full_name,
+                "first_name": first_name or full_name,
+                "username": username,
+                "link_url": key,
+                "link_label": link_label,
+                "joined_at": joined_iso,
+                "already_sent": already_sent,
+                "in_queue": in_queue,
+            })
+
+        self._log("INFO", f"Historial leído para [{link_label}]: {len(importers_list)} miembros encontrados.")
+        return importers_list
+
+    async def enqueue_existing_importers(
+        self,
+        url: str,
+        selected_user_ids: list[int] | None = None,
+    ) -> int:
+        key = _invite_key(url)
+        link_cfg = self.links.get(key)
+        if not link_cfg:
+            raise ValueError("Enlace no encontrado. Pulsa primero 'Cargar enlaces'.")
+
+        importers = await self.fetch_invite_importers(key, limit=100)
+        allowed_set = {int(x) for x in selected_user_ids} if selected_user_ids else None
+        queued_ids = {int(q["user_id"]) for q in self.pending_queue}
+        added = 0
+
+        # Encolar del más antiguo al más reciente
+        for imp in reversed(importers):
+            uid = int(imp["user_id"])
+            if allowed_set is not None and uid not in allowed_set:
+                continue
+            if uid in self.sent_user_ids or uid in queued_ids:
+                continue
+
+            self.pending_queue.append({
+                "user_id": uid,
+                "full_name": imp["full_name"],
+                "first_name": imp["first_name"],
+                "username": imp.get("username"),
+                "link_url": key,
+                "link_label": imp["link_label"],
+                "joined_at": imp.get("joined_at") or _now_iso(),
+            })
+            queued_ids.add(uid)
+            added += 1
+
+        self._log(
+            "INFO",
+            f"Encolados {added} miembros anteriores de [{link_cfg.get('label', 'Enlace')}] para envío con intervalos.",
+        )
+        return added
+
+    async def fetch_invite_importers(
+        self,
+        url: str,
+        limit: int = 300,
+        requested: bool = False,
+    ) -> list[dict[str, Any]]:
+        key = _invite_key(url)
+        entity = await self._resolve_channel_entity()
+        assert self.client is not None
+
+        users_by_id: dict[int, Any] = {}
+        raw_importers: list[Any] = []
+        offset_date: int | datetime = 0
+        offset_user: Any = types.InputUserEmpty()
+        page_size = 100
+        max_pages = max(1, (min(max(1, limit), 500) + page_size - 1) // page_size)
+        seen_uids: set[int] = set()
+
+        for _ in range(max_pages):
+            res = await self.client(
+                functions.messages.GetChatInviteImportersRequest(
+                    peer=entity,
+                    link=key,
+                    requested=requested or None,
+                    offset_date=offset_date,
+                    offset_user=offset_user,
+                    limit=page_size,
+                )
+            )
+            for u in getattr(res, "users", []):
+                users_by_id[int(u.id)] = u
+
+            page_imps = list(getattr(res, "importers", []) or [])
+            if not page_imps:
+                break
+
+            added_in_page = 0
+            for imp in page_imps:
+                uid = int(imp.user_id)
+                if uid not in seen_uids:
+                    seen_uids.add(uid)
+                    raw_importers.append(imp)
+                    added_in_page += 1
+
+            last_imp = page_imps[-1]
+            last_user = users_by_id.get(int(last_imp.user_id))
+            if added_in_page == 0 or len(page_imps) < page_size or not last_user:
+                break
+
+            offset_date = getattr(last_imp, "date", 0) or 0
+            offset_user = await self.client.get_input_entity(last_user)
+
+        queued_ids = {int(q["user_id"]) for q in self.pending_queue}
+        link_cfg = self.links.get(key, {})
+        link_label = link_cfg.get("label") or "Enlace"
+
+        importers_list: list[dict[str, Any]] = []
+        for imp in raw_importers:
+            uid = int(imp.user_id)
+            u = users_by_id.get(uid)
+            if not u or getattr(u, "bot", False):
+                continue
+
+            first_name = getattr(u, "first_name", "") or ""
+            last_name = getattr(u, "last_name", "") or ""
+            full_name = f"{first_name} {last_name}".strip() or f"Usuario {uid}"
+            username = getattr(u, "username", None)
+            joined_dt = getattr(imp, "date", None)
+            joined_iso = joined_dt.isoformat() if isinstance(joined_dt, datetime) else None
+
+            importers_list.append({
+                "user_id": uid,
+                "full_name": full_name,
+                "first_name": first_name or full_name,
+                "username": username,
+                "link_url": key,
+                "link_label": link_label,
+                "joined_at": joined_iso,
+                "is_request": bool(requested),
+                "already_sent": uid in self.sent_user_ids,
+                "in_queue": uid in queued_ids,
+            })
+
+        kind_txt = "solicitudes pendientes" if requested else "miembros"
+        self._log("INFO", f"Historial leído para [{link_label}]: {len(importers_list)} {kind_txt}.")
+        return importers_list
+
+    async def approve_and_enqueue_requests(
+        self,
+        url: str,
+        user_ids: list[int] | None = None,
+        send_welcome: bool = True,
+    ) -> dict[str, int]:
+        key = _invite_key(url)
+        link_cfg = self.links.get(key)
+        if not link_cfg:
+            raise ValueError("Enlace no encontrado. Pulsa primero 'Cargar enlaces'.")
+
+        entity = await self._resolve_channel_entity()
+        assert self.client is not None
+
+        pending_reqs = await self.fetch_invite_importers(key, limit=200, requested=True)
+        allowed_set = {int(x) for x in user_ids} if user_ids else None
+        queued_ids = {int(q["user_id"]) for q in self.pending_queue}
+
+        approved_count = 0
+        queued_count = 0
+
+        for req in reversed(pending_reqs):
+            uid = int(req["user_id"])
+            if allowed_set is not None and uid not in allowed_set:
+                continue
+
+            try:
+                input_user = await self.client.get_input_entity(uid)
+                await self.client(
+                    functions.messages.HideChatJoinRequestRequest(
+                        peer=entity,
+                        user_id=input_user,
+                        approved=True,
+                    )
+                )
+                approved_count += 1
+            except Exception as exc:
+                self._log("WARNING", f"No se pudo aprobar solicitud de {req['full_name']} (id:{uid}): {exc}")
+                continue
+
+            if send_welcome and uid not in self.sent_user_ids and uid not in queued_ids:
+                self.pending_queue.append({
+                    "user_id": uid,
+                    "full_name": req["full_name"],
+                    "first_name": req["first_name"],
+                    "username": req.get("username"),
+                    "link_url": key,
+                    "link_label": req["link_label"],
+                    "joined_at": req.get("joined_at") or _now_iso(),
+                })
+                queued_ids.add(uid)
+                queued_count += 1
+
+        self._log(
+            "INFO",
+            f"[{link_cfg.get('label', 'Enlace')}] Aprobadas {approved_count} solicitudes; {queued_count} encoladas para bienvenida.",
+        )
+        return {"approved": approved_count, "queued": queued_count}
 
     async def _handle_incoming_dm(self, event) -> None:
         if not event.is_private or event.out:
@@ -388,9 +660,27 @@ class WelcomeLinkManager:
         self.recipients.insert(0, record)
         self._save_state()
 
+    async def _poll_channel_if_due(self) -> None:
+        now = asyncio.get_running_loop().time()
+        if now - self._last_poll_ts < 15.0:
+            return
+        self._last_poll_ts = now
+        if not self.enabled or not self.channel.strip():
+            return
+        if not any(l.get("enabled") for l in self.links.values()):
+            return
+        try:
+            await self.sync_recent_admin_joins(silent=True)
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = f"No se pudo leer ingresos del canal: {exc}"
+            self._log("ERROR", self.last_error)
+
     async def _queue_loop(self) -> None:
         while True:
             try:
+                await self._poll_channel_if_due()
+
                 if not self.enabled or not self.pending_queue:
                     self.sending_now = False
                     self.current_target = None
@@ -449,7 +739,8 @@ class WelcomeLinkManager:
                         "INFO",
                         f"Bienvenida enviada a {entry['full_name']} ({'@' + entry['username'] if entry.get('username') else f'id:{uid}'}) [{entry['link_label']}]",
                     )
-                except (UserPrivacyRestrictedError, UserIsBlockedError) as exc:
+                except (UserPrivacyRestrictedError, UserIsBlockedError):
+                    self.sent_user_ids.add(uid)
                     self._upsert_recipient({
                         "user_id": uid,
                         "full_name": entry["full_name"],

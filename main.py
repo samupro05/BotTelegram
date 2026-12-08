@@ -216,3 +216,60 @@ async def sync_recent_welcome_joins():
         return {"ok": True, "added": added, "pending_count": len(welcome_manager.pending_queue)}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+class EnqueueImportersPayload(BaseModel):
+    url: str
+    user_ids: list[int] | None = None
+
+
+class ApproveRequestsPayload(BaseModel):
+    url: str
+    user_ids: list[int] | None = None
+    send_welcome: bool = True
+
+
+@app.get("/welcome/links/importers")
+async def get_link_importers(url: str, limit: int = 300, requested: bool = False):
+    try:
+        importers = await welcome_manager.fetch_invite_importers(
+            url=url,
+            limit=limit,
+            requested=requested,
+        )
+        return {"ok": True, "importers": importers}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/welcome/links/approve-requests")
+async def approve_link_requests(payload: ApproveRequestsPayload):
+    try:
+        result = await welcome_manager.approve_and_enqueue_requests(
+            url=payload.url,
+            user_ids=payload.user_ids,
+            send_welcome=payload.send_welcome,
+        )
+        return {
+            "ok": True,
+            **result,
+            "pending_count": len(welcome_manager.pending_queue),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/welcome/links/enqueue-importers")
+async def enqueue_link_importers(payload: EnqueueImportersPayload):
+    try:
+        added = await welcome_manager.enqueue_existing_importers(
+            url=payload.url,
+            selected_user_ids=payload.user_ids,
+        )
+        return {
+            "ok": True,
+            "added": added,
+            "pending_count": len(welcome_manager.pending_queue),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
