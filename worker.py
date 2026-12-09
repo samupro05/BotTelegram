@@ -648,7 +648,7 @@ class CampaignWorker:
             **extra_kwargs,
         )
 
-async def send_interleaved(self, folders: dict[str, list[tuple[object, str]]], item: dict[str, Any]) -> None:
+    async def send_interleaved(self, folders: dict[str, list[tuple[object, str]]], item: dict[str, Any]) -> None:
         file_path = Path(item["file"])
         if not folders or not file_path.exists():
             return
@@ -714,3 +714,66 @@ async def send_interleaved(self, folders: dict[str, list[tuple[object, str]]], i
             self.current_group = None
             self.current_folder = None
             self.next_action_at = None
+
+    async def loop(self) -> None:
+        if not API_ID or not API_HASH or not SESSION_STRING or not SOURCE_GROUP:
+            self.last_error = "Faltan TG_API_ID, TG_API_HASH, TG_SESSION_STRING o SOURCE_GROUP"
+            log.error(self.last_error)
+            return
+
+        try:
+            await self.ensure_connected()
+        except Exception as exc:
+            self.last_error = str(exc)
+            log.error(self.last_error)
+            return
+
+        log.info("Worker conectado a Telegram con StringSession.")
+        self.last_error = None
+        await self.refresh_folders_count()
+
+        while True:
+            try:
+                await self.wait_if_paused()
+
+                items = await self.sync_items(prune_missing=True)
+                folders = await self.get_folder_groups()
+                if items and folders:
+                    idx = self._normalize_index()
+                    current = items[idx]
+                    self.last_run = datetime.now(timezone.utc).isoformat()
+                    log.info(
+                        f"Iniciando tanda #{idx + 1}/{len(items)} "
+                        f"(msg_id={current['msg_id']}, tipo={current.get('media_type', 'photo')}) en modo intercalado"
+                    )
+                    await self.send_interleaved(folders, current)
+                    if self.items:
+                        self.index = (idx + 1) % len(self.items)
+                self.last_error = None
+            except Exception as exc:
+                self.last_error = str(exc)
+                log.error(f"Error en ciclo: {exc}")
+                try:
+                    await self.ensure_connected(force_reconnect=True)
+                except Exception as conn_exc:
+                    log.error(f"Fallo al reconectar en ciclo: {conn_exc}")
+
+            self.phase = "Esperando siguiente ciclo"
+            self.next_action_at = datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp() + self.cycle_seconds,
+                tz=timezone.utc,
+            ).isoformat()
+            await asyncio.sleep(self.cycle_seconds)
+
+    async def start(self) -> None:
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.loop())
+
+    async def stop(self) -> None:
+        if self.task and not self.task.done():
+            self.task.cancel()
+        if self.client and self.client.is_connected():
+            await self.client.disconnect()
+
+
+worker = CampaignWorker()
