@@ -4,7 +4,6 @@ import inspect
 import logging
 import os
 import random
-from welcome_manager import welcome_manager
 from collections import deque
 from datetime import datetime, timezone
 from itertools import zip_longest
@@ -20,6 +19,9 @@ from telethon.errors import (
 )
 from telethon.extensions import html as telethon_html
 from telethon.sessions import StringSession
+from telethon.tl.types import DocumentAttributeVideo
+
+from welcome_manager import welcome_manager
 
 
 def load_dotenv_file(env_path: Path = Path(".env")) -> None:
@@ -59,6 +61,9 @@ DEFAULT_CYCLE_SECONDS = max(10, env_int("CYCLE_SECONDS", 2533))
 DEFAULT_MIN_DELAY = max(1, env_int("MIN_DELAY_SECONDS", 47))
 DEFAULT_MAX_DELAY = max(DEFAULT_MIN_DELAY, env_int("MAX_DELAY_SECONDS", 96))
 
+MIN_VIDEO_SECONDS = max(1, env_int("MIN_VIDEO_SECONDS", 5))
+MAX_VIDEO_SECONDS = max(MIN_VIDEO_SECONDS, env_int("MAX_VIDEO_SECONDS", 17))
+
 DEFAULT_FOLDERS = [
     "musas",
     "traviesas",
@@ -70,6 +75,7 @@ DEFAULT_FOLDERS = [
     "sugar",
     "mae",
     "amorpropio",
+    "dai",
 ]
 MEDIA_DIR = Path("/tmp/datos_envio/media")
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -97,6 +103,37 @@ if not logging.getLogger().handlers:
     )
 
 
+def extract_video_duration_seconds(msg: Any) -> float | None:
+    media_doc = getattr(msg, "video", None) or getattr(msg, "document", None)
+    if not media_doc:
+        return None
+
+    mime = (getattr(media_doc, "mime_type", "") or "").lower()
+    is_video_obj = getattr(msg, "video", None) is not None or mime.startswith("video/")
+
+    duration = getattr(media_doc, "duration", None)
+    for attr in getattr(media_doc, "attributes", []) or []:
+        if isinstance(attr, DocumentAttributeVideo):
+            is_video_obj = True
+            if attr.duration is not None:
+                duration = float(attr.duration)
+            break
+
+    if not is_video_obj or duration is None:
+        return None
+    return float(duration)
+
+
+def is_valid_short_video(
+    duration_seconds: float | None,
+    min_sec: int = MIN_VIDEO_SECONDS,
+    max_sec: int = MAX_VIDEO_SECONDS,
+) -> bool:
+    if duration_seconds is None:
+        return False
+    return min_sec <= round(duration_seconds) <= max_sec
+
+
 class CampaignWorker:
     def __init__(self) -> None:
         self.client: TelegramClient | None = None
@@ -105,6 +142,7 @@ class CampaignWorker:
         self.index: int = 0
         self.items: list[dict[str, Any]] = []
         self.excluded_msg_ids: set[int] = set()
+        self.skipped_duration_msg_ids: set[int] = set()
         self.target_folders: list[str] = list(DEFAULT_FOLDERS)
         self.folders_count: dict[str, int] = {name: 0 for name in DEFAULT_FOLDERS}
         self.cycle_seconds: int = DEFAULT_CYCLE_SECONDS
@@ -159,6 +197,8 @@ class CampaignWorker:
             "cycle_seconds": self.cycle_seconds,
             "min_delay_seconds": self.min_delay_seconds,
             "max_delay_seconds": self.max_delay_seconds,
+            "video_min_seconds": MIN_VIDEO_SECONDS,
+            "video_max_seconds": MAX_VIDEO_SECONDS,
             "last_run": self.last_run,
             "last_error": self.last_error,
         }
@@ -168,6 +208,8 @@ class CampaignWorker:
             "index": idx,
             "tanda_num": idx + 1,
             "msg_id": item["msg_id"],
+            "media_type": item.get("media_type") or "photo",
+            "duration": item.get("duration"),
             "text": item.get("text") or "",
             "html_text": item.get("html_text") or html.escape(item.get("text") or "").replace("\n", "<br/>"),
             "has_media": Path(item["file"]).exists(),
@@ -210,7 +252,6 @@ class CampaignWorker:
             log.info(f"Publicación eliminada desde el panel (msg_id={msg_id}). Restantes: {len(self.items)}")
         return deleted
 
-
     def update_item_text(self, msg_id: int, new_text: str) -> dict[str, Any] | None:
         cleaned_text = new_text or ""
         rendered_html = html.escape(cleaned_text).replace("\n", "<br/>")
@@ -229,8 +270,17 @@ class CampaignWorker:
                 p = Path(it["file"])
                 if p.exists():
                     return p
-        fallback = MEDIA_DIR / f"foto_{msg_id}.jpg"
-        return fallback if fallback.exists() else None
+        for candidate in (
+            MEDIA_DIR / f"foto_{msg_id}.jpg",
+            MEDIA_DIR / f"video_{msg_id}.mp4",
+            MEDIA_DIR / f"video_{msg_id}.mov",
+        ):
+            if candidate.exists():
+                return candidate
+        for match in MEDIA_DIR.glob(f"*_{msg_id}.*"):
+            if match.is_file():
+                return match
+        return None
 
     async def ensure_connected(self, force_reconnect: bool = False) -> None:
         if not API_ID or not API_HASH or not SESSION_STRING:
@@ -308,10 +358,32 @@ class CampaignWorker:
             log.warning(f"No se pudo obtener topic '{SOURCE_TOPIC_NAME}': {exc}")
         return None
 
+    def _classify_message_media(self, msg: Any) -> tuple[str | None, float | None]:
+        if getattr(msg, "photo", None):
+            return "photo", None
+        duration = extract_video_duration_seconds(msg)
+        if duration is not None:
+            if is_valid_short_video(duration, MIN_VIDEO_SECONDS, MAX_VIDEO_SECONDS):
+                return "video", duration
+            if msg.id not in self.skipped_duration_msg_ids:
+                self.skipped_duration_msg_ids.add(msg.id)
+                log.warning(
+                    f"Video omitido (msg_id={msg.id}, duracion={round(duration, 1)}s): "
+                    f"solo se permiten videos entre {MIN_VIDEO_SECONDS}s y {MAX_VIDEO_SECONDS}s."
+                )
+            return None, None
+        return None, None
+
+    async def _download_message_media(self, msg: Any, media_type: str, target_path: Path) -> Path:
+        assert self.client is not None
+        source_media = msg.photo if media_type == "photo" else (msg.video or msg.document or msg.media)
+        downloaded = await self.client.download_media(source_media, file=str(target_path))
+        return Path(downloaded) if downloaded else target_path
+
     async def sync_items(self, prune_missing: bool = True) -> list[dict[str, Any]]:
         await self.ensure_connected()
         assert self.client is not None
-        self.phase = "Sincronizando fotos"
+        self.phase = "Sincronizando fotos y videos"
         peer_arg: int | str = int(SOURCE_GROUP) if SOURCE_GROUP.lstrip("-").isdigit() else SOURCE_GROUP
         source_entity = await self.client.get_entity(peer_arg)
         topic_id = await self.resolve_topic_id(source_entity)
@@ -333,13 +405,16 @@ class CampaignWorker:
             current_msg_id = self.items[self._normalize_index()]["msg_id"]
 
         existing_by_id: dict[int, dict[str, Any]] = {it["msg_id"]: it for it in self.items}
-        fetched_msgs: list[Any] = []
+        fetched_entries: list[tuple[Any, str, float | None]] = []
 
         async def _collect_messages(iter_kwargs: dict[str, Any]) -> None:
-            fetched_msgs.clear()
+            fetched_entries.clear()
             async for msg in self.client.iter_messages(source_entity, **iter_kwargs):
-                if msg.photo and msg.id not in self.excluded_msg_ids:
-                    fetched_msgs.append(msg)
+                if msg.id in self.excluded_msg_ids:
+                    continue
+                m_type, dur = self._classify_message_media(msg)
+                if m_type is not None:
+                    fetched_entries.append((msg, m_type, dur))
 
         try:
             await _collect_messages(kwargs)
@@ -351,36 +426,49 @@ class CampaignWorker:
             else:
                 raise
 
-        fetched_ids = {m.id for m in fetched_msgs}
+        fetched_ids = {m.id for m, _, _ in fetched_entries}
         rebuilt_items: list[dict[str, Any]] = []
         added_count = 0
         updated_count = 0
 
-        for msg in fetched_msgs:
+        for msg, m_type, dur in fetched_entries:
             raw_ents = list(msg.entities or [])
             entities_raw = [ent.to_dict() for ent in raw_ents]
             text_val = msg.message or ""
             rendered_html = self._render_telegram_html(text_val, raw_ents)
+            default_ext = ".jpg" if m_type == "photo" else ".mp4"
+            prefix = "foto" if m_type == "photo" else "video"
 
             if msg.id in existing_by_id:
                 prev = existing_by_id[msg.id]
                 file_path = Path(prev["file"])
                 if not file_path.exists():
-                    await self.client.download_media(msg.photo, file=str(file_path))
-                if prev.get("text") != text_val or prev.get("html_text") != rendered_html:
+                    file_path = await self._download_message_media(
+                        msg, m_type, MEDIA_DIR / f"{prefix}_{msg.id}{default_ext}"
+                    )
+                if (
+                    prev.get("text") != text_val
+                    or prev.get("html_text") != rendered_html
+                    or prev.get("media_type") != m_type
+                ):
                     updated_count += 1
                 rebuilt_items.append({
                     "msg_id": msg.id,
+                    "media_type": m_type,
+                    "duration": dur if dur is not None else prev.get("duration"),
                     "file": str(file_path),
                     "text": text_val,
                     "html_text": rendered_html,
                     "entities": entities_raw,
                 })
             else:
-                file_path = MEDIA_DIR / f"foto_{msg.id}.jpg"
-                await self.client.download_media(msg.photo, file=str(file_path))
+                file_path = await self._download_message_media(
+                    msg, m_type, MEDIA_DIR / f"{prefix}_{msg.id}{default_ext}"
+                )
                 rebuilt_items.append({
                     "msg_id": msg.id,
+                    "media_type": m_type,
+                    "duration": dur,
                     "file": str(file_path),
                     "text": text_val,
                     "html_text": rendered_html,
@@ -546,16 +634,21 @@ class CampaignWorker:
         file_path: Path,
         caption: str,
         entities: list,
+        media_type: str = "photo",
     ) -> None:
         assert self.client is not None
+        extra_kwargs: dict[str, Any] = {}
+        if media_type == "video":
+            extra_kwargs["supports_streaming"] = True
         await self.client.send_file(
             entity=peer,
             file=str(file_path),
             caption=caption or None,
             formatting_entities=entities or None,
+            **extra_kwargs,
         )
 
-    async def send_interleaved(self, folders: dict[str, list[tuple[object, str]]], item: dict[str, Any]) -> None:
+async def send_interleaved(self, folders: dict[str, list[tuple[object, str]]], item: dict[str, Any]) -> None:
         file_path = Path(item["file"])
         if not folders or not file_path.exists():
             return
@@ -572,6 +665,7 @@ class CampaignWorker:
 
         caption = item.get("text") or ""
         entities = self.build_entities(item.get("entities") or [], item.get("msg_id"))
+        media_type = item.get("media_type") or "photo"
 
         try:
             for idx, (folder_name, peer, gname) in enumerate(queue):
@@ -581,10 +675,10 @@ class CampaignWorker:
                 self.next_action_at = None
                 try:
                     await self.ensure_connected()
-                    await self._send_single(peer, file_path, caption, entities)
+                    await self._send_single(peer, file_path, caption, entities, media_type=media_type)
                     self.tanda_sent += 1
                     self.total_sent_session += 1
-                    log.info(f"Enviado a '{gname}' [{folder_name}]")
+                    log.info(f"Enviado ({media_type}) a '{gname}' [{folder_name}]")
                 except (ChatWriteForbiddenError, UserBannedInChannelError, SlowModeWaitError) as exc:
                     self.tanda_errors += 1
                     log.error(f"Error en '{gname}' [{folder_name}]: {exc}")
@@ -597,7 +691,7 @@ class CampaignWorker:
                         log.warning(f"Desconexión detectada en '{gname}' [{folder_name}]. Reconectando y reintentando...")
                         try:
                             await self.ensure_connected(force_reconnect=True)
-                            await self._send_single(peer, file_path, caption, entities)
+                            await self._send_single(peer, file_path, caption, entities, media_type=media_type)
                             self.tanda_sent += 1
                             self.total_sent_session += 1
                             log.info(f"Enviado tras reconexión a '{gname}' [{folder_name}]")
@@ -620,63 +714,3 @@ class CampaignWorker:
             self.current_group = None
             self.current_folder = None
             self.next_action_at = None
-
-    async def loop(self) -> None:
-        if not API_ID or not API_HASH or not SESSION_STRING or not SOURCE_GROUP:
-            self.last_error = "Faltan TG_API_ID, TG_API_HASH, TG_SESSION_STRING o SOURCE_GROUP"
-            log.error(self.last_error)
-            return
-
-        try:
-            await self.ensure_connected()
-        except Exception as exc:
-            self.last_error = str(exc)
-            log.error(self.last_error)
-            return
-
-        log.info("Worker conectado a Telegram con StringSession.")
-        self.last_error = None
-        await self.refresh_folders_count()
-
-        while True:
-            try:
-                await self.wait_if_paused()
-
-                items = await self.sync_items(prune_missing=True)
-                folders = await self.get_folder_groups()
-                if items and folders:
-                    idx = self._normalize_index()
-                    current = items[idx]
-                    self.last_run = datetime.now(timezone.utc).isoformat()
-                    log.info(f"Iniciando tanda #{idx + 1}/{len(items)} (msg_id={current['msg_id']}) en modo intercalado")
-                    await self.send_interleaved(folders, current)
-                    if self.items:
-                        self.index = (idx + 1) % len(self.items)
-                self.last_error = None
-            except Exception as exc:
-                self.last_error = str(exc)
-                log.error(f"Error en ciclo: {exc}")
-                try:
-                    await self.ensure_connected(force_reconnect=True)
-                except Exception as conn_exc:
-                    log.error(f"Fallo al reconectar en ciclo: {conn_exc}")
-
-            self.phase = "Esperando siguiente ciclo"
-            self.next_action_at = datetime.fromtimestamp(
-                datetime.now(timezone.utc).timestamp() + self.cycle_seconds,
-                tz=timezone.utc,
-            ).isoformat()
-            await asyncio.sleep(self.cycle_seconds)
-
-    async def start(self) -> None:
-        if self.task is None or self.task.done():
-            self.task = asyncio.create_task(self.loop())
-
-    async def stop(self) -> None:
-        if self.task and not self.task.done():
-            self.task.cancel()
-        if self.client and self.client.is_connected():
-            await self.client.disconnect()
-
-
-worker = CampaignWorker()

@@ -1,5 +1,6 @@
 import logging
 import os
+import mimetypes
 from welcome_manager import welcome_manager
 from contextlib import asynccontextmanager
 
@@ -85,11 +86,13 @@ async def remove_item(msg_id: int):
 
 @app.get("/media/{msg_id}")
 async def get_media(msg_id: int):
-    media_path = worker.get_media_path(msg_id)
-    if not media_path:
-        raise HTTPException(status_code=404, detail="Imagen no encontrada")
-    return FileResponse(media_path, media_type="image/jpeg")
-
+    path = worker.get_media_path(msg_id)
+    if not path or not path.exists():
+        raise HTTPException(status_code=404, detail="Media no encontrada")
+    guessed_type, _ = mimetypes.guess_type(path.name)
+    if not guessed_type:
+        guessed_type = "video/mp4" if path.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv") else "image/jpeg"
+    return FileResponse(path=str(path), media_type=guessed_type)
 
 @app.get("/logs")
 async def get_logs(limit: int = 120):
@@ -162,10 +165,13 @@ async def force_sync():
 class WelcomeConfigPayload(BaseModel):
     channel: str | None = None
     enabled: bool | None = None
-    min_interval: int | None = Field(default=None, ge=5, le=3600)
-    max_interval: int | None = Field(default=None, ge=5, le=3600)
-    batch_limit: int | None = Field(default=None, ge=1, le=500)
+    min_interval: int | None = None
+    max_interval: int | None = None
+    batch_limit: int | None = None
     welcome_text: str | None = None
+    followup_enabled: bool | None = None
+    followup_hours: int | None = None
+    followup_text: str | None = None
 
 
 class WelcomeLinkTogglePayload(BaseModel):
@@ -179,7 +185,7 @@ async def get_welcome_status():
 
 
 @app.post("/welcome/config")
-async def save_welcome_config(payload: WelcomeConfigPayload):
+async def update_welcome_config(payload: WelcomeConfigPayload):
     return welcome_manager.update_config(
         channel=payload.channel,
         enabled=payload.enabled,
@@ -187,7 +193,19 @@ async def save_welcome_config(payload: WelcomeConfigPayload):
         max_interval=payload.max_interval,
         batch_limit=payload.batch_limit,
         welcome_text=payload.welcome_text,
+        followup_enabled=payload.followup_enabled,
+        followup_hours=payload.followup_hours,
+        followup_text=payload.followup_text,
     )
+
+@app.post("/welcome/followup/scan")
+async def scan_welcome_followups():
+    added = welcome_manager.scan_due_followups()
+    return {
+        "ok": True,
+        "added": added,
+        "followup_queue_count": len(welcome_manager.followup_queue),
+    }
 
 
 @app.post("/welcome/links/sync")
